@@ -1,5 +1,13 @@
 # story_moe: decoder-only transformer with RoPE, sparse Top-2 MoE, and KV cache
 
+<img src="docs/marked-story.svg" width="100%" alt="The model's unedited story with blue pencil marks where it goes wrong">
+
+I built this transformer from scratch and trained it twice on TinyStories, once with an ordinary feed-forward layer and once with four experts where each token picks two. The story above is from the second one.
+
+The expert model finished at perplexity 10.03 against 10.77 for the dense one. It also has 1.84 times the body parameters and took 1.87 times as long to train, so read that as a win on equal data, not on equal cost.
+
+<img src="docs/perplexity.svg" width="100%" alt="Validation perplexity over training; the MoE stays below the dense model">
+
 A next-token language model trained from random initialization on a fixed
 TinyStories subset. It continues short story prompts. It is not an
 instruction-tuned assistant.
@@ -12,284 +20,6 @@ test suite and again in fp32 on the trained models. Resume is verified on an
 A100 as well as on CPU. Both full 20M-token runs finished on the same A100 in
 bf16, and the cache benchmarks ran on the trained checkpoints. Every number
 below came off a run.
-
-## Setup
-
-```bash
-python -m venv .venv
-.venv\Scripts\activate           # Windows
-pip install -e ".[dev]"
-```
-
-PyTorch is installed from PyPI by the line above. On Colab, torch is already
-present, so install the rest with `pip install transformers datasets pyyaml`.
-
-## Commands that exist today
-
-```bash
-# 1. Tokenize the TinyStories subset and write the packed uint16 cache.
-python -m story_moe.data prepare --config configs/debug_dense.yaml
-
-# 2. Print a batch and assert the Day 1 data contract (shape, dtype, ID range,
-#    single shift), plus a tokenizer round trip.
-python -m story_moe.data show --config configs/debug_dense.yaml
-
-# 3. Overfit a couple of fixed blocks. Wiring test, not an experiment.
-python -m story_moe.train overfit --config configs/debug_dense.yaml --steps 200
-
-# 4. Save, reload, and take another update.
-python -m story_moe.train resume-smoke --config configs/debug_dense.yaml
-
-# 5. Train the baseline.
-python -m story_moe.train train --config configs/debug_dense.yaml
-python -m story_moe.train train --config configs/debug_dense.yaml --resume checkpoints/debug_dense/latest.pt
-
-# 6. Sample from a trained checkpoint.
-python -m story_moe.generate --checkpoint checkpoints/train_moe/latest.pt --prompt "Once upon a time" --max-new-tokens 120
-
-# 7. Measure the KV cache against an uncached decode.
-python -m story_moe.benchmark --checkpoint checkpoints/train_moe/latest.pt --precision bf16 --batch-size 32 --out results/bench_moe.json
-
-# 8. Redraw the README figure from the benchmark JSON.
-python docs/make_figures.py
-
-# 9. Run the test suite.
-pytest -q
-```
-
-`train.device` defaults to `cuda`. Pass `--device cpu` to run anywhere. The run
-refuses to start if the GPU does not match `train.require_gpu_name`, or if the
-requested precision is unsupported. Colab reassigns accelerators between
-sessions, and a dense/MoE pair split across two of them is not comparable.
-
-These overrides save a config edit. On `train`, `--device`, `--precision`,
-`--require-gpu-name`, `--out-dir`, `--data-cache`, `--max-tokens`,
-`--max-updates` and `--resume`. On `data prepare`, `--cache-dir`,
-`--train-stories` and `--val-stories`.
-
-## Running on Colab
-
-`notebooks/story_moe_colab.ipynb` sets up and launches. It holds no model code.
-
-Code reaches Colab through GitHub:
-
-```bash
-!git clone https://github.com/fotiht/story_moe.git /content/story_moe
-!cd /content/story_moe && pip install -e . --no-deps
-```
-
-The notebook's clone cell also carries a token-based path left over from when
-this repo was private. A public clone needs no credential, so skip the
-`GH_TOKEN` setup unless you have forked to a private repo of your own.
-
-Colab behaves differently from the other environments in three ways:
-
-- Never run `pip install torch` there. Its torch is built against the driver on
-  that VM, and the PyPI wheel can replace it with one that does not match, after
-  which the GPU fails to initialize. The notebook uses `pip install -e . --no-deps`
-  so `pyproject.toml` cannot pull torch in.
-- The VM's disk is deleted when the session ends, and sessions end on their own.
-  Checkpoints and the token cache go to mounted Drive via `--out-dir` and
-  `--data-cache`, and `--resume` picks the run back up from there.
-- Pin the accelerator. The notebook's first cell prints the GPU name and whether
-  bf16 is supported, then tells you what to pass for `--require-gpu-name` and
-  `--precision`. Use the same pair for the dense and the MoE run, and record it.
-  Otherwise the two runs are not comparable and the tokens/s figures mean nothing
-  next to each other.
-
-Both configs share one data cache, so step 1 is run once and serves the dense
-and MoE runs alike.
-
-Measured caches, both with the GPT-2 tokenizer and stride equal to block_size:
-
-| Cache | Split | Stories | Blocks | Unique stream tokens | Discarded | Scored targets |
-| --- | --- | --- | --- | --- | --- | --- |
-| debug, T=128 | train | 1,000 | 1,763 | 225,790 | 125 | 225,664 |
-| debug, T=128 | validation | 200 | 339 | 43,427 | 34 | 43,392 |
-| experiment, T=512 | train | 90,000 | 39,361 | 20,152,860 | 27 | 20,152,832 |
-| experiment, T=512 | validation | 2,000 | 854 | 437,459 | 210 | 437,248 |
-
-The validation row's unique-token count is derived from the block count and the
-discarded remainder rather than read off the log. The same arithmetic reproduces
-the train row's reported 20,152,860 exactly.
-
-That is 226 tokens per story in the debug cache and 223.9 in the experiment
-cache, which sets the epoch count for any given processed-token budget. At
-16,384 tokens per update, the 20M-token budget covers 0.99 passes.
-
-## Data contract
-
-Fixed for both models. Changing any of it invalidates the comparison.
-
-| Property | Value |
-| --- | --- |
-| Dataset | `roneneldan/TinyStories`, official train / validation splits |
-| Tokenizer | pretrained GPT-2 (`AutoTokenizer.from_pretrained("gpt2")`), no custom BPE |
-| Special tokens | `add_special_tokens=False`, then exactly one EOS appended per story |
-| Padding | none, and there is no pad token |
-| Packing | stories concatenated per split, cut into windows of `block_size + 1` |
-| Stride | `block_size` (default), so consecutive windows share one boundary token |
-| Sampling | shuffled permutation per epoch, without replacement |
-| Shift | `inputs = window[:-1]`, `targets = window[1:]` |
-| Remainder | discarded, never padded, never scored. Count recorded in `data/cache/<split>.json` |
-| Story boundaries | attention crosses them inside a block, and EOS does not reset attention |
-
-Subset selection is `random.Random(seed).sample(...)`, and the selected index
-list, its hash, the split size and the tokenizer fingerprint are all written to
-`data/cache/<split>.json` so a later run can prove it used the same data.
-
-## Architecture
-
-Pre-norm decoder blocks, multi-head causal self-attention, RoPE on queries and
-keys only, LayerNorm, GELU experts, tied input/output embeddings, bias-free
-linear projections. The feed-forward sublayer is either a dense MLP or four
-experts with Top-2 routing and a renormalized softmax gate.
-
-The MoE computes only the experts a token selected. Each expert's assigned rows
-are gathered, run through one MLP call, weighted, and scatter-added back. Over
-N tokens that is k*N token-expert evaluations rather than E*N. A dense
-all-experts version exists solely as a test oracle.
-
-The balancing objective is a Top-k adaptation of the Switch loss. `f_e` is
-expert e's share of the k*N assignments, `P_e` the mean full softmax probability,
-and `L = E * sum_e f_e * P_e`. Under uniform routing this equals 1 rather than
-0, so driving it toward zero is the wrong target. A value of 1 is also no
-evidence that routing is balanced, for reasons in "Reading the routing
-diagnostics" below. Gradients reach the router through `P_e`, the probabilities
-before top-k truncation, and through the renormalized selected weights, which
-are never detached. The top-k indices are discrete and carry no gradient.
-
-Position comes from RoPE alone. There is no learned positional embedding table.
-Attention masking uses `j <= past_len + i` in its general form from the start,
-so enabling the KV cache changed the arguments and left the masking logic
-alone.
-
-### Parameter accounting
-
-With the GPT-2 vocabulary (50,257) the tied embedding dominates a small model,
-so report both the total and the non-embedding ("body") count. Neither
-substitutes for the other. The total is what a reader means by "model size",
-while the body is what differs between the two architectures. RoPE contributes
-no parameters, so "embedding" is exactly the tied token embedding.
-
-The debug dense row is confirmed against an instantiated model. `body = 394,496`
-is 131,072 attention plus 262,144 MLP plus 1,280 LayerNorm, and
-`embedding = 6,432,896` is 50,257 × 128. The other rows are computed from config
-shapes.
-
-| Config | Embedding | Attention | MLP / experts | Total | Embedding share |
-| --- | --- | --- | --- | --- | --- |
-| Debug dense (2L, D=128, m=512) | 6.43M | 0.13M | 0.26M | 6.83M | 94% |
-| Debug MoE (2L, D=128, 4×m=256) | 6.43M | 0.13M | 0.52M | 7.09M | 91% |
-| Experiment dense (6L, D=384, m=4096) | 19.30M | 3.54M | 18.87M | 41.72M | 46% |
-| Experiment MoE (6L, D=384, 4×m=2048) | 19.30M | 3.54M | 37.75M | 60.60M | 32% |
-
-All four rows are confirmed against instantiated models. Exact counts, as total
-and body. Debug dense 6,827,392 and 394,496. Debug MoE 7,090,560 and 657,664.
-Experiment dense 41,721,984 and 22,423,296. Experiment MoE 60,605,568 and
-41,306,880. The debug MoE body reproduces as 131,072 attention plus 524,288
-experts plus 1,280 LayerNorm plus 1,024 router.
-
-The debug tier is a plumbing demonstration. Counting forward matmul FLOPs per
-token, with the output projection at `2VD`, the attention projections at
-`2·4D²L`, the QK^T and AV matmuls at `2·2TDL` and the MLP at `2·2DmL`, the debug
-tier spends 93.3% on the tied output projection, 3.8% on the MLP and 2.9% on
-attention. The feed-forward change therefore touches under 4% of the compute,
-and the two models differ by 3.8% in total parameters. At the experiment tier
-the split is 43.8% output projection, 42.8% MLP and 13.4% attention, so the MoE
-swap touches over 40% of the forward cost. That is why the main experiment runs
-at 6 layers and d_model 384, in `configs/train_dense.yaml` and
-`configs/train_moe.yaml`, at 41.72M against 60.60M parameters with bodies of
-22.42M against 41.30M.
-
-### Measured throughput
-
-All on `NVIDIA A100-SXM4-40GB` except the CPU row, marginal rate rather than
-cumulative, measured over the later updates of each probe.
-
-| Setup | Precision | Tokens/s | Peak memory |
-| --- | --- | --- | --- |
-| Debug tier, microbatch 4, T=128 | bf16 | 55,800 | not recorded |
-| Experiment dense, microbatch 8, T=512 | bf16 | 122,100 | 4,139 MiB |
-| Experiment MoE, microbatch 8, T=512 | bf16 | 60,800 | 4,642 MiB |
-| Debug tier, microbatch 4, T=128, CPU (Windows) | fp32 | 2,200 to 2,600 | n/a |
-
-The MoE is 2.01 times slower per token than the dense model at the same tier.
-That cost is the gather and scatter dispatch, and it is why the spec warns
-against assuming a speedup. At 20M tokens it predicted 2.7 minutes for the dense
-run against 5.5 minutes for the MoE. The full runs came in at 3.2 and 6.1
-minutes, a ratio of 1.87. The gap is validation passes and checkpoint writes
-that the probes did not include.
-
-The experiment tier also runs 2.2 times faster per token than the debug tier
-despite six times the compute, because the larger tensors use the GPU better.
-Peak memory is 11% of the card, so microbatch 8 still leaves headroom.
-
-Marginal rate within each probe was flat to within 1%. Colab runs torch
-2.11.0+cu128 and the Windows venv runs 2.14.0, so any number quoted here names
-the one that produced it.
-
-## Comparison protocol
-
-Same tokenizer, data subset, validation protocol, attention backbone, context,
-precision, effective batch, and processed-token budget. Both models trained from
-scratch. `tests/test_config.py` enforces that the two YAML files differ only in
-the feed-forward fields.
-
-Default matching is approximate active-MLP compute. With expert width `m` and
-Top-2, dense width is `2*m`, which matches the selected MLP arithmetic per
-token. It does not match runtime or full-model FLOPs. The MoE still stores four
-experts, and router and dispatch overhead are extra.
-
-Because Colab reassigns accelerators between sessions, `train.device`,
-`train.precision` and `train.require_gpu_name` are asserted at startup. A dense
-run on an A100 in bf16 and an MoE run on a T4 in fp16 are not comparable.
-
-## Sampling and coverage
-
-Training batches come from a shuffled permutation consumed in order, reshuffled
-at each epoch boundary. With `torch.randint`, which samples with replacement,
-drawing n batches' worth from n blocks reaches only `1 - (1-1/n)^n ≈ 63%` of
-them, so a budget described as "one pass" would leave a third of the data unseen
-while showing other blocks twice. With a permutation, "0.98 passes" means 98% of
-blocks, each seen once. The sampler's permutation, cursor and epoch are saved in
-every checkpoint, so a resume continues from where it stopped instead of
-reshuffling.
-
-## Reading the routing diagnostics
-
-Uniform routing over four experts would put 0.250 of the assignments on each.
-The 30-update probe showed the fractions drifting away from that, reaching
-max/min 1.97 at step 20. The full run shows that drift reversing. Fractions
-below are averaged over the six MoE layers and over all four microbatches of the
-logged update:
-
-| Step | Assignment fractions | max/min | aux |
-| --- | --- | --- | --- |
-| 0 | 0.277, 0.234, 0.235, 0.254 | 1.18 | 1.0214 |
-| 100 | 0.265, 0.314, 0.222, 0.199 | 1.58 | 1.0588 |
-| 200 | 0.256, 0.288, 0.225, 0.232 | 1.28 | 1.0276 |
-| 600 | 0.257, 0.283, 0.222, 0.238 | 1.27 | 1.0203 |
-| 1219 | 0.259, 0.286, 0.218, 0.237 | 1.31 | 1.0220 |
-
-Worst imbalance is around step 100, near the end of the 60-update warmup. From
-roughly step 200 the fractions sit in a stable band with max/min between 1.27 and
-1.32, and no expert falls below 0.21. Nothing starved and nothing collapsed.
-
-Two caveats on reading that table. The fractions are a layer average, so a layer
-skewed one way and a layer skewed the other would partly cancel. Per-layer
-statistics are collected, but only the average reaches the log. Separately, a
-balanced router says nothing about whether the experts specialized, and this
-project has not measured that.
-
-Read `assignment_fraction` for balance. The auxiliary loss is a poor substitute.
-With `L = E · Σ f_e P_e`, near-uniform probabilities `P_e ≈ 1/E` give
-`L = E · (1/E) · Σ f_e = 1` for any assignment distribution at all, including
-total collapse onto one expert. An untrained router has near-uniform
-probabilities, so an auxiliary loss sitting at 1.0 early in training says almost
-nothing about load balance. The full run shows the same thing from the other
-side. `aux` moved over a range of about 0.04 across 1,220 updates while the
-assignment fractions moved visibly.
 
 ## Results
 
@@ -482,6 +212,314 @@ line asserts something no earlier line set up. This is the expected shape for
 41M parameters at 0.99 passes over 20M tokens. It is also why perplexity 10.03
 means "better than 10.77 under an identical protocol" and carries no claim about
 quality.
+
+## Setup
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate           # Windows
+pip install -e ".[dev]"
+```
+
+PyTorch is installed from PyPI by the line above. On Colab, torch is already
+present, so install the rest with `pip install transformers datasets pyyaml`.
+
+## Commands that exist today
+
+<details>
+<summary>Every command</summary>
+
+```bash
+# 1. Tokenize the TinyStories subset and write the packed uint16 cache.
+python -m story_moe.data prepare --config configs/debug_dense.yaml
+
+# 2. Print a batch and assert the Day 1 data contract (shape, dtype, ID range,
+#    single shift), plus a tokenizer round trip.
+python -m story_moe.data show --config configs/debug_dense.yaml
+
+# 3. Overfit a couple of fixed blocks. Wiring test, not an experiment.
+python -m story_moe.train overfit --config configs/debug_dense.yaml --steps 200
+
+# 4. Save, reload, and take another update.
+python -m story_moe.train resume-smoke --config configs/debug_dense.yaml
+
+# 5. Train the baseline.
+python -m story_moe.train train --config configs/debug_dense.yaml
+python -m story_moe.train train --config configs/debug_dense.yaml --resume checkpoints/debug_dense/latest.pt
+
+# 6. Sample from a trained checkpoint.
+python -m story_moe.generate --checkpoint checkpoints/train_moe/latest.pt --prompt "Once upon a time" --max-new-tokens 120
+
+# 7. Measure the KV cache against an uncached decode.
+python -m story_moe.benchmark --checkpoint checkpoints/train_moe/latest.pt --precision bf16 --batch-size 32 --out results/bench_moe.json
+
+# 8. Redraw the README figure from the benchmark JSON.
+python docs/make_figures.py
+
+# 9. Run the test suite.
+pytest -q
+```
+
+`train.device` defaults to `cuda`. Pass `--device cpu` to run anywhere. The run
+refuses to start if the GPU does not match `train.require_gpu_name`, or if the
+requested precision is unsupported. Colab reassigns accelerators between
+sessions, and a dense/MoE pair split across two of them is not comparable.
+
+These overrides save a config edit. On `train`, `--device`, `--precision`,
+`--require-gpu-name`, `--out-dir`, `--data-cache`, `--max-tokens`,
+`--max-updates` and `--resume`. On `data prepare`, `--cache-dir`,
+`--train-stories` and `--val-stories`.
+
+</details>
+
+## Running on Colab
+
+<details>
+<summary>Notes for Colab</summary>
+
+`notebooks/story_moe_colab.ipynb` sets up and launches. It holds no model code.
+
+Code reaches Colab through GitHub:
+
+```bash
+!git clone https://github.com/fotiht/story_moe.git /content/story_moe
+!cd /content/story_moe && pip install -e . --no-deps
+```
+
+The notebook's clone cell also carries a token-based path left over from when
+this repo was private. A public clone needs no credential, so skip the
+`GH_TOKEN` setup unless you have forked to a private repo of your own.
+
+Colab behaves differently from the other environments in three ways:
+
+- Never run `pip install torch` there. Its torch is built against the driver on
+  that VM, and the PyPI wheel can replace it with one that does not match, after
+  which the GPU fails to initialize. The notebook uses `pip install -e . --no-deps`
+  so `pyproject.toml` cannot pull torch in.
+- The VM's disk is deleted when the session ends, and sessions end on their own.
+  Checkpoints and the token cache go to mounted Drive via `--out-dir` and
+  `--data-cache`, and `--resume` picks the run back up from there.
+- Pin the accelerator. The notebook's first cell prints the GPU name and whether
+  bf16 is supported, then tells you what to pass for `--require-gpu-name` and
+  `--precision`. Use the same pair for the dense and the MoE run, and record it.
+  Otherwise the two runs are not comparable and the tokens/s figures mean nothing
+  next to each other.
+
+Both configs share one data cache, so step 1 is run once and serves the dense
+and MoE runs alike.
+
+Measured caches, both with the GPT-2 tokenizer and stride equal to block_size:
+
+| Cache | Split | Stories | Blocks | Unique stream tokens | Discarded | Scored targets |
+| --- | --- | --- | --- | --- | --- | --- |
+| debug, T=128 | train | 1,000 | 1,763 | 225,790 | 125 | 225,664 |
+| debug, T=128 | validation | 200 | 339 | 43,427 | 34 | 43,392 |
+| experiment, T=512 | train | 90,000 | 39,361 | 20,152,860 | 27 | 20,152,832 |
+| experiment, T=512 | validation | 2,000 | 854 | 437,459 | 210 | 437,248 |
+
+The validation row's unique-token count is derived from the block count and the
+discarded remainder rather than read off the log. The same arithmetic reproduces
+the train row's reported 20,152,860 exactly.
+
+That is 226 tokens per story in the debug cache and 223.9 in the experiment
+cache, which sets the epoch count for any given processed-token budget. At
+16,384 tokens per update, the 20M-token budget covers 0.99 passes.
+
+</details>
+
+## Data contract
+
+<details>
+<summary>Dataset, tokenizer and packing</summary>
+
+Fixed for both models. Changing any of it invalidates the comparison.
+
+| Property | Value |
+| --- | --- |
+| Dataset | `roneneldan/TinyStories`, official train / validation splits |
+| Tokenizer | pretrained GPT-2 (`AutoTokenizer.from_pretrained("gpt2")`), no custom BPE |
+| Special tokens | `add_special_tokens=False`, then exactly one EOS appended per story |
+| Padding | none, and there is no pad token |
+| Packing | stories concatenated per split, cut into windows of `block_size + 1` |
+| Stride | `block_size` (default), so consecutive windows share one boundary token |
+| Sampling | shuffled permutation per epoch, without replacement |
+| Shift | `inputs = window[:-1]`, `targets = window[1:]` |
+| Remainder | discarded, never padded, never scored. Count recorded in `data/cache/<split>.json` |
+| Story boundaries | attention crosses them inside a block, and EOS does not reset attention |
+
+Subset selection is `random.Random(seed).sample(...)`, and the selected index
+list, its hash, the split size and the tokenizer fingerprint are all written to
+`data/cache/<split>.json` so a later run can prove it used the same data.
+
+</details>
+
+## Architecture
+
+<details>
+<summary>Design, parameter counts, throughput</summary>
+
+Pre-norm decoder blocks, multi-head causal self-attention, RoPE on queries and
+keys only, LayerNorm, GELU experts, tied input/output embeddings, bias-free
+linear projections. The feed-forward sublayer is either a dense MLP or four
+experts with Top-2 routing and a renormalized softmax gate.
+
+The MoE computes only the experts a token selected. Each expert's assigned rows
+are gathered, run through one MLP call, weighted, and scatter-added back. Over
+N tokens that is k*N token-expert evaluations rather than E*N. A dense
+all-experts version exists solely as a test oracle.
+
+The balancing objective is a Top-k adaptation of the Switch loss. `f_e` is
+expert e's share of the k*N assignments, `P_e` the mean full softmax probability,
+and `L = E * sum_e f_e * P_e`. Under uniform routing this equals 1 rather than
+0, so driving it toward zero is the wrong target. A value of 1 is also no
+evidence that routing is balanced, for reasons in "Reading the routing
+diagnostics" below. Gradients reach the router through `P_e`, the probabilities
+before top-k truncation, and through the renormalized selected weights, which
+are never detached. The top-k indices are discrete and carry no gradient.
+
+Position comes from RoPE alone. There is no learned positional embedding table.
+Attention masking uses `j <= past_len + i` in its general form from the start,
+so enabling the KV cache changed the arguments and left the masking logic
+alone.
+
+### Parameter accounting
+
+With the GPT-2 vocabulary (50,257) the tied embedding dominates a small model,
+so report both the total and the non-embedding ("body") count. Neither
+substitutes for the other. The total is what a reader means by "model size",
+while the body is what differs between the two architectures. RoPE contributes
+no parameters, so "embedding" is exactly the tied token embedding.
+
+The debug dense row is confirmed against an instantiated model. `body = 394,496`
+is 131,072 attention plus 262,144 MLP plus 1,280 LayerNorm, and
+`embedding = 6,432,896` is 50,257 × 128. The other rows are computed from config
+shapes.
+
+| Config | Embedding | Attention | MLP / experts | Total | Embedding share |
+| --- | --- | --- | --- | --- | --- |
+| Debug dense (2L, D=128, m=512) | 6.43M | 0.13M | 0.26M | 6.83M | 94% |
+| Debug MoE (2L, D=128, 4×m=256) | 6.43M | 0.13M | 0.52M | 7.09M | 91% |
+| Experiment dense (6L, D=384, m=4096) | 19.30M | 3.54M | 18.87M | 41.72M | 46% |
+| Experiment MoE (6L, D=384, 4×m=2048) | 19.30M | 3.54M | 37.75M | 60.60M | 32% |
+
+All four rows are confirmed against instantiated models. Exact counts, as total
+and body. Debug dense 6,827,392 and 394,496. Debug MoE 7,090,560 and 657,664.
+Experiment dense 41,721,984 and 22,423,296. Experiment MoE 60,605,568 and
+41,306,880. The debug MoE body reproduces as 131,072 attention plus 524,288
+experts plus 1,280 LayerNorm plus 1,024 router.
+
+The debug tier is a plumbing demonstration. Counting forward matmul FLOPs per
+token, with the output projection at `2VD`, the attention projections at
+`2·4D²L`, the QK^T and AV matmuls at `2·2TDL` and the MLP at `2·2DmL`, the debug
+tier spends 93.3% on the tied output projection, 3.8% on the MLP and 2.9% on
+attention. The feed-forward change therefore touches under 4% of the compute,
+and the two models differ by 3.8% in total parameters. At the experiment tier
+the split is 43.8% output projection, 42.8% MLP and 13.4% attention, so the MoE
+swap touches over 40% of the forward cost. That is why the main experiment runs
+at 6 layers and d_model 384, in `configs/train_dense.yaml` and
+`configs/train_moe.yaml`, at 41.72M against 60.60M parameters with bodies of
+22.42M against 41.30M.
+
+### Measured throughput
+
+All on `NVIDIA A100-SXM4-40GB` except the CPU row, marginal rate rather than
+cumulative, measured over the later updates of each probe.
+
+| Setup | Precision | Tokens/s | Peak memory |
+| --- | --- | --- | --- |
+| Debug tier, microbatch 4, T=128 | bf16 | 55,800 | not recorded |
+| Experiment dense, microbatch 8, T=512 | bf16 | 122,100 | 4,139 MiB |
+| Experiment MoE, microbatch 8, T=512 | bf16 | 60,800 | 4,642 MiB |
+| Debug tier, microbatch 4, T=128, CPU (Windows) | fp32 | 2,200 to 2,600 | n/a |
+
+The MoE is 2.01 times slower per token than the dense model at the same tier.
+That cost is the gather and scatter dispatch, and it is why the spec warns
+against assuming a speedup. At 20M tokens it predicted 2.7 minutes for the dense
+run against 5.5 minutes for the MoE. The full runs came in at 3.2 and 6.1
+minutes, a ratio of 1.87. The gap is validation passes and checkpoint writes
+that the probes did not include.
+
+The experiment tier also runs 2.2 times faster per token than the debug tier
+despite six times the compute, because the larger tensors use the GPU better.
+Peak memory is 11% of the card, so microbatch 8 still leaves headroom.
+
+Marginal rate within each probe was flat to within 1%. Colab runs torch
+2.11.0+cu128 and the Windows venv runs 2.14.0, so any number quoted here names
+the one that produced it.
+
+</details>
+
+## Comparison protocol
+
+Same tokenizer, data subset, validation protocol, attention backbone, context,
+precision, effective batch, and processed-token budget. Both models trained from
+scratch. `tests/test_config.py` enforces that the two YAML files differ only in
+the feed-forward fields.
+
+Default matching is approximate active-MLP compute. With expert width `m` and
+Top-2, dense width is `2*m`, which matches the selected MLP arithmetic per
+token. It does not match runtime or full-model FLOPs. The MoE still stores four
+experts, and router and dispatch overhead are extra.
+
+Because Colab reassigns accelerators between sessions, `train.device`,
+`train.precision` and `train.require_gpu_name` are asserted at startup. A dense
+run on an A100 in bf16 and an MoE run on a T4 in fp16 are not comparable.
+
+## Sampling and coverage
+
+<details>
+<summary>Why batches are drawn without replacement</summary>
+
+Training batches come from a shuffled permutation consumed in order, reshuffled
+at each epoch boundary. With `torch.randint`, which samples with replacement,
+drawing n batches' worth from n blocks reaches only `1 - (1-1/n)^n ≈ 63%` of
+them, so a budget described as "one pass" would leave a third of the data unseen
+while showing other blocks twice. With a permutation, "0.98 passes" means 98% of
+blocks, each seen once. The sampler's permutation, cursor and epoch are saved in
+every checkpoint, so a resume continues from where it stopped instead of
+reshuffling.
+
+</details>
+
+## Reading the routing diagnostics
+
+<details>
+<summary>Routing table and its caveats</summary>
+
+Uniform routing over four experts would put 0.250 of the assignments on each.
+The 30-update probe showed the fractions drifting away from that, reaching
+max/min 1.97 at step 20. The full run shows that drift reversing. Fractions
+below are averaged over the six MoE layers and over all four microbatches of the
+logged update:
+
+| Step | Assignment fractions | max/min | aux |
+| --- | --- | --- | --- |
+| 0 | 0.277, 0.234, 0.235, 0.254 | 1.18 | 1.0214 |
+| 100 | 0.265, 0.314, 0.222, 0.199 | 1.58 | 1.0588 |
+| 200 | 0.256, 0.288, 0.225, 0.232 | 1.28 | 1.0276 |
+| 600 | 0.257, 0.283, 0.222, 0.238 | 1.27 | 1.0203 |
+| 1219 | 0.259, 0.286, 0.218, 0.237 | 1.31 | 1.0220 |
+
+Worst imbalance is around step 100, near the end of the 60-update warmup. From
+roughly step 200 the fractions sit in a stable band with max/min between 1.27 and
+1.32, and no expert falls below 0.21. Nothing starved and nothing collapsed.
+
+Two caveats on reading that table. The fractions are a layer average, so a layer
+skewed one way and a layer skewed the other would partly cancel. Per-layer
+statistics are collected, but only the average reaches the log. Separately, a
+balanced router says nothing about whether the experts specialized, and this
+project has not measured that.
+
+Read `assignment_fraction` for balance. The auxiliary loss is a poor substitute.
+With `L = E · Σ f_e P_e`, near-uniform probabilities `P_e ≈ 1/E` give
+`L = E · (1/E) · Σ f_e = 1` for any assignment distribution at all, including
+total collapse onto one expert. An untrained router has near-uniform
+probabilities, so an auxiliary loss sitting at 1.0 early in training says almost
+nothing about load balance. The full run shows the same thing from the other
+side. `aux` moved over a range of about 0.04 across 1,220 updates while the
+assignment fractions moved visibly.
+
+</details>
 
 ## Limitations
 
